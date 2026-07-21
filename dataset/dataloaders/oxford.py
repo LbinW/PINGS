@@ -244,44 +244,101 @@ class OxfordDataset:
 
     def read_calib_file(self, yaml_file_path: str):
 
-        calib_dict = {}
         with open(yaml_file_path, 'r') as file:
             calib_dict = yaml.safe_load(file)
 
-            for cam_name in self.cam_list:
-                cur_camera_calib = calib_dict[cam_name]
-                self.K_mats[cam_name] = np.array(cur_camera_calib["K_rect"])
+        calib_dir = os.path.dirname(yaml_file_path)
 
-                # load extrinsics version 1
-                # T_c_l_mat = np.array(cur_camera_calib["T_cam_lidar"])
+        for cam_name in self.cam_list:
+            # cam-lidar-imu.yaml: extrinsics
+            cur_camera_extrin = calib_dict[cam_name]
 
-                # load extrinsics version 2
-                T_c_l_t_q = np.array(cur_camera_calib["T_cam_lidar_t_xyz_q_xyzw_overwrite"])
+            # cam0.yaml / cam1.yaml / cam2.yaml: intrinsics
+            cam_intrin_file = os.path.join(calib_dir, f"{cam_name}.yaml")
+            if not os.path.exists(cam_intrin_file):
+                raise FileNotFoundError(
+                    f"Cannot find intrinsic file: {cam_intrin_file}. "
+                    f"Please download calibration/{cam_name}.yaml"
+                )
+
+            with open(cam_intrin_file, 'r') as f:
+                cam_intrin = yaml.safe_load(f)
+
+            # Prefer projection_matrix if available; otherwise use camera_matrix.
+            if "projection_matrix" in cam_intrin:
+                P_data = cam_intrin["projection_matrix"]["data"]
+                P = np.array(P_data, dtype=np.float64).reshape(
+                    cam_intrin["projection_matrix"]["rows"],
+                    cam_intrin["projection_matrix"]["cols"]
+                )
+                K_mat = P[:3, :3]
+            elif "camera_matrix" in cam_intrin:
+                K_data = cam_intrin["camera_matrix"]["data"]
+                K_mat = np.array(K_data, dtype=np.float64).reshape(
+                    cam_intrin["camera_matrix"]["rows"],
+                    cam_intrin["camera_matrix"]["cols"]
+                )
+            else:
+                raise KeyError(
+                    f"No projection_matrix or camera_matrix found in {cam_intrin_file}. "
+                    f"Available keys: {cam_intrin.keys()}"
+                )
+
+            self.K_mats[cam_name] = K_mat
+
+            # Extrinsics: LiDAR -> camera
+            if "T_cam_lidar_t_xyz_q_xyzw_overwrite" in cur_camera_extrin:
+                T_c_l_t_q = np.array(cur_camera_extrin["T_cam_lidar_t_xyz_q_xyzw_overwrite"])
                 t_c_l = T_c_l_t_q[:3]
-                quat_rot_c_l = np.array([T_c_l_t_q[6], T_c_l_t_q[3], T_c_l_t_q[4], T_c_l_t_q[5]]) 
+                quat_rot_c_l = np.array([T_c_l_t_q[6], T_c_l_t_q[3], T_c_l_t_q[4], T_c_l_t_q[5]])
                 T_c_l_mat = tran_quat_to_mat(t_c_l, quat_rot_c_l)
+            elif "T_cam_lidar" in cur_camera_extrin:
+                T_c_l_mat = np.array(cur_camera_extrin["T_cam_lidar"], dtype=np.float64)
+            else:
+                raise KeyError(
+                    f"No T_cam_lidar found for {cam_name}. "
+                    f"Available keys: {cur_camera_extrin.keys()}"
+                )
 
-                self.T_c_l_mats[cam_name] = T_c_l_mat
+            self.T_c_l_mats[cam_name] = T_c_l_mat
 
-                self.cam_widths[cam_name] = int(cur_camera_calib["width"])
-                self.cam_heights[cam_name] = int(cur_camera_calib["height"])
+            if "image_width" in cam_intrin:
+                self.cam_widths[cam_name] = int(cam_intrin["image_width"])
+            elif "width" in cam_intrin:
+                self.cam_widths[cam_name] = int(cam_intrin["width"])
+            else:
+                self.cam_widths[cam_name] = 1440
 
-                cur_intrinsic = o3d.camera.PinholeCameraIntrinsic()
-                cur_intrinsic.set_intrinsics(
-                                    height=self.cam_heights[cam_name],
-                                    width=self.cam_widths[cam_name],
-                                    fx=self.K_mats[cam_name][0,0],
-                                    fy=self.K_mats[cam_name][1,1],
-                                    cx=self.K_mats[cam_name][0,2],
-                                    cy=self.K_mats[cam_name][1,2])
+            if "image_height" in cam_intrin:
+                self.cam_heights[cam_name] = int(cam_intrin["image_height"])
+            elif "height" in cam_intrin:
+                self.cam_heights[cam_name] = int(cam_intrin["height"])
+            else:
+                self.cam_heights[cam_name] = 1080
 
-                self.intrinsics_o3d[cam_name] = cur_intrinsic
+            cur_intrinsic = o3d.camera.PinholeCameraIntrinsic()
+            cur_intrinsic.set_intrinsics(
+                height=self.cam_heights[cam_name],
+                width=self.cam_widths[cam_name],
+                fx=self.K_mats[cam_name][0, 0],
+                fy=self.K_mats[cam_name][1, 1],
+                cx=self.K_mats[cam_name][0, 2],
+                cy=self.K_mats[cam_name][1, 2]
+            )
 
+            self.intrinsics_o3d[cam_name] = cur_intrinsic
+
+        # Base -> LiDAR transform.
+        # New Oxford Spires calibration files may not contain this field directly.
+        if "T_base_lidar_t_xyz_q_xyzw" in calib_dict:
             T_b_l_t_q = np.array(calib_dict["T_base_lidar_t_xyz_q_xyzw"])
-            t_b_l = T_b_l_t_q[:3]
-            quat_rot_b_l = np.array([T_b_l_t_q[6], T_b_l_t_q[3], T_b_l_t_q[4], T_b_l_t_q[5]]) 
-            self.T_b_l_mat = tran_quat_to_mat(t_b_l, quat_rot_b_l)
-            self.T_l_b_mat = np.linalg.inv(self.T_b_l_mat)
+        else:
+            T_b_l_t_q = np.array([0.0, 0.0, 0.124, 0.0, 0.0, 1.0, 0.0])
+
+        t_b_l = T_b_l_t_q[:3]
+        quat_rot_b_l = np.array([T_b_l_t_q[6], T_b_l_t_q[3], T_b_l_t_q[4], T_b_l_t_q[5]])
+        self.T_b_l_mat = tran_quat_to_mat(t_b_l, quat_rot_b_l)
+        self.T_l_b_mat = np.linalg.inv(self.T_b_l_mat)
 
     def project_points_to_cam(self, points, points_rgb, img, T_c_l, K_mat):
         
